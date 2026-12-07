@@ -1,3 +1,5 @@
+mod common;
+
 use axum::{
     Router,
     body::{Body, to_bytes},
@@ -107,13 +109,35 @@ protocol = "openai_chat"
         .spawn()
         .unwrap();
     let mut service = Service { child, directory };
-    for _ in 0..200 {
+    let probe = format!("probe-{}", uuid::Uuid::new_v4());
+    let client = Client::builder(TokioExecutor::new()).build_http::<Full<Bytes>>();
+    for _ in 0..300 {
         assert!(
             service.child.try_wait().unwrap().is_none(),
             "service exited"
         );
-        if tokio::net::TcpStream::connect(address).await.is_ok() {
-            return (service, format!("http://{address}"));
+        if let Ok(Ok(_)) = tokio::time::timeout(
+            Duration::from_millis(200),
+            client.request(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!("http://{address}/{probe}"))
+                    .body(Full::new(Bytes::new()))
+                    .unwrap(),
+            ),
+        )
+        .await
+        {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            let owned = fs::read_dir(service.directory.join("logs"))
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter(|f| f.path().extension().is_some_and(|e| e == "jsonl"))
+                .any(|f| fs::read_to_string(f.path()).is_ok_and(|s| s.contains(&probe)));
+            if owned {
+                return (service, format!("http://{address}"));
+            }
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
@@ -553,7 +577,12 @@ async fn strict_admission_never_forwards_probes_and_audit_observes_without_rewri
                     .unwrap()
                     .lines()
                     .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-                    .filter(|event| event["fields"]["event"] == "admission_rejected")
+                    .filter(|event| {
+                        event["fields"]["event"] == "admission_rejected"
+                            && !event["fields"]["request_path"]
+                                .as_str()
+                                .is_some_and(|p| p.starts_with("/probe-"))
+                    })
                     .collect::<Vec<_>>()
             })
             .collect();
@@ -909,13 +938,7 @@ async fn capture_hot_reload_and_graceful_shutdown_preserve_an_existing_stream() 
         .unwrap()
         .replace("[capture]\nenabled = true", "[capture]\nenabled = false");
     fs::write(&config, updated).unwrap();
-    assert!(
-        Command::new("kill")
-            .args(["-HUP", &service.child.id().to_string()])
-            .status()
-            .unwrap()
-            .success()
-    );
+    common::send_signal(service.child.id(), libc::SIGHUP);
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
         let reloaded = fs::read_dir(service.directory.join("logs"))
@@ -953,13 +976,7 @@ async fn capture_hot_reload_and_graceful_shutdown_preserve_an_existing_stream() 
     .await;
     assert_eq!(status, 200);
     assert_eq!(received, format!("{START}{END}"));
-    assert!(
-        Command::new("kill")
-            .args(["-TERM", &service.child.id().to_string()])
-            .status()
-            .unwrap()
-            .success()
-    );
+    common::send_signal(service.child.id(), libc::SIGTERM);
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert!(
         service.child.try_wait().unwrap().is_none(),

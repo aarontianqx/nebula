@@ -1,5 +1,5 @@
 use axum::http::{Method, Uri};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashSet},
     net::SocketAddr,
@@ -7,7 +7,7 @@ use std::{
     time::Duration,
 };
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
     pub version: u32,
@@ -29,7 +29,7 @@ pub struct Config {
     pub routes: Vec<Route>,
 }
 
-#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct Server {
     pub listen: SocketAddr,
@@ -43,17 +43,44 @@ pub struct Server {
     pub max_rewrite_bytes: usize,
 }
 
-#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct Dashboard {
     pub enabled: bool,
     pub listen: SocketAddr,
+    pub config_edit: bool,
+    pub auth: DashboardAuth,
 }
 impl Default for Dashboard {
     fn default() -> Self {
         Self {
             enabled: false,
             listen: SocketAddr::from(([127, 0, 0, 1], 8788)),
+            config_edit: true,
+            auth: DashboardAuth::default(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct DashboardAuth {
+    pub enabled: bool,
+    pub username: String,
+    pub password: String,
+    pub secret: String,
+    pub token_ttl_seconds: u64,
+    pub allowed_hosts: Vec<String>,
+}
+impl Default for DashboardAuth {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            username: "admin".into(),
+            password: String::new(),
+            secret: String::new(),
+            token_ttl_seconds: 7 * 86400,
+            allowed_hosts: Vec::new(),
         }
     }
 }
@@ -78,7 +105,7 @@ impl Server {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct Logging {
     pub directory: Option<PathBuf>,
@@ -113,7 +140,7 @@ impl Logging {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct Audit {
     pub enabled: bool,
@@ -141,7 +168,7 @@ impl Default for Audit {
         }
     }
 }
-#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct Admission {
     pub strict: bool,
@@ -159,7 +186,7 @@ impl Default for Admission {
         }
     }
 }
-#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct Capture {
     pub enabled: bool,
@@ -287,7 +314,7 @@ impl<'a> GeminiPath<'a> {
     }
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Provider {
     pub origin: String,
@@ -299,7 +326,7 @@ pub struct Provider {
     pub request_profiles: BTreeMap<String, RequestProfile>,
 }
 
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct RequestProfile {
     pub set: BTreeMap<String, serde_json::Value>,
@@ -322,7 +349,7 @@ impl RequestProfile {
     }
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Route {
     pub id: String,
@@ -359,12 +386,12 @@ fn response_limit() -> usize {
 fn event_limit() -> usize {
     1024 * 1024
 }
-#[derive(Clone, Copy, Debug, Deserialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Adapter {
     CompletionsToChat,
 }
-#[derive(Clone, Copy, Debug, Deserialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PromptMode {
     RawUser,
@@ -387,12 +414,35 @@ pub struct Plan<'a> {
     pub path_streaming: Option<bool>,
 }
 
+pub fn apply_auth_env(config: &mut Config) {
+    if let Ok(username) = std::env::var("TRANSIT_AUTH_USERNAME")
+        && !username.trim().is_empty()
+    {
+        config.dashboard.auth.username = username;
+    }
+    if let Ok(password) = std::env::var("TRANSIT_AUTH_PASSWORD")
+        && !password.is_empty()
+    {
+        config.dashboard.auth.password = password;
+        config.dashboard.auth.enabled = true;
+    }
+    if let Ok(secret) = std::env::var("TRANSIT_AUTH_SECRET")
+        && !secret.is_empty()
+    {
+        config.dashboard.auth.secret = secret;
+        config.dashboard.auth.enabled = true;
+    }
+}
+
 impl Config {
     pub fn load(path: &Path) -> Result<Self, String> {
         let data = std::fs::read_to_string(path)
             .map_err(|e| format!("cannot read config {}: {e}", path.display()))?;
+        Self::from_toml_str(&data)
+    }
+    pub fn from_toml_str(data: &str) -> Result<Self, String> {
         // TOML diagnostics may contain source lines, which could contain credentials.
-        let value: Self = toml::from_str(&data).map_err(|e| {
+        let value: Self = toml::from_str(data).map_err(|e| {
             let location = e
                 .span()
                 .map(|s| {
@@ -406,7 +456,34 @@ impl Config {
         value.validate()?;
         Ok(value)
     }
-    fn validate(&self) -> Result<(), String> {
+    pub fn from_json_value(value: serde_json::Value) -> Result<Self, String> {
+        let config: Self =
+            serde_json::from_value(value).map_err(|e| format!("invalid config schema: {e}"))?;
+        config.validate()?;
+        Ok(config)
+    }
+    pub fn to_toml(&self) -> Result<String, String> {
+        toml::to_string_pretty(self).map_err(|_| "cannot serialize config to TOML".into())
+    }
+    pub fn reload_compatible(&self, current: &Config) -> Result<(), String> {
+        if self.server != current.server {
+            return Err("server settings require a service restart".into());
+        }
+        if self.dashboard != current.dashboard {
+            return Err("dashboard settings require a service restart".into());
+        }
+        if self.audit != current.audit {
+            return Err("audit settings require a service restart".into());
+        }
+        if self.capture.directory != current.capture.directory {
+            return Err("capture.directory requires a service restart".into());
+        }
+        if self.logging.restart_settings() != current.logging.restart_settings() {
+            return Err("logging directory, rotation, retention and cleanup interval require a service restart".into());
+        }
+        Ok(())
+    }
+    pub fn validate(&self) -> Result<(), String> {
         if self.version != 1 {
             return Err("unsupported config version".into());
         }
@@ -424,6 +501,23 @@ impl Config {
                 return Err(
                     "dashboard requires a nonzero port different from the proxy port".into(),
                 );
+            }
+            if self.dashboard.auth.enabled {
+                let auth = &self.dashboard.auth;
+                if auth.username.trim().is_empty() || auth.username.len() > 64 {
+                    return Err("dashboard.auth.username must be 1-64 characters".into());
+                }
+                if auth.password.len() < 6 {
+                    return Err("dashboard.auth.password must be at least 6 characters".into());
+                }
+                if auth.secret.len() < 16 {
+                    return Err("dashboard.auth.secret must be at least 16 characters".into());
+                }
+                if !(60..=30 * 86400).contains(&auth.token_ttl_seconds) {
+                    return Err(
+                        "dashboard.auth.token_ttl_seconds must be between 60 and 2592000".into(),
+                    );
+                }
             }
         }
         if server.max_in_flight == 0

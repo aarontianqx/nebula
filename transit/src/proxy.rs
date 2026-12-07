@@ -109,20 +109,35 @@ fn not_found() -> Response<Body> {
         .body(Body::empty())
         .expect("static HTTP response")
 }
-fn reject_admission(app: &App, method: &Method, uri: &Uri, reason: &str) -> Response<Body> {
+fn reject_admission(
+    app: &App,
+    headers: &axum::http::HeaderMap,
+    method: &Method,
+    uri: &Uri,
+    reason: &str,
+) -> Response<Body> {
     app.gate.reject();
+    let credential_hash = crate::identity::credential_hash(headers, uri.query());
     tracing::info!(
         event = "admission_rejected",
         method = %method,
         request_path = %path_for_log(uri.path()),
         status = 404,
         reason,
+        has_credential = credential_hash.is_some(),
+        credential_hash = credential_hash.as_deref().unwrap_or(""),
     );
     not_found()
 }
 async fn live(State(app): State<Arc<App>>, method: Method, uri: Uri) -> Response<Body> {
     if !health_allowed(&app, &method) {
-        return reject_admission(&app, &method, &uri, "health_hidden_or_method");
+        return reject_admission(
+            &app,
+            &axum::http::HeaderMap::new(),
+            &method,
+            &uri,
+            "health_hidden_or_method",
+        );
     }
     Json(
         json!({"status":"alive","logging_degraded":app.logs.health.degraded.load(Ordering::Relaxed),"log_write_failures":app.logs.health.failures.load(Ordering::Relaxed),"log_events_dropped":app.logs.dropped.dropped_lines(),"capture_enabled":app.capture.settings.read().unwrap_or_else(|e|e.into_inner()).enabled,"capture_degraded":app.capture.is_degraded(),"capture_failures":app.capture.health.failures.load(Ordering::Relaxed),"audit_enabled":app.audit.is_some(),"audit_degraded":app.audit.as_ref().is_some_and(|a|a.is_degraded()),"audit_write_failures":app.audit.as_ref().map_or(0,|a|a.health.failures.load(Ordering::Relaxed)),"audit_dropped_records":app.audit.as_ref().map_or(0,|a|a.health.dropped_records.load(Ordering::Relaxed)),"observation_active":app.observations.as_ref().map_or(0,|o|o.health.active.load(Ordering::Relaxed)),"observation_skipped":app.observations.as_ref().map_or(0,|o|o.health.skipped.load(Ordering::Relaxed)),"observation_failures":app.observations.as_ref().map_or(0,|o|o.health.failures.load(Ordering::Relaxed)),"admission_rejected":app.gate.rejected.load(Ordering::Relaxed)}),
@@ -130,7 +145,13 @@ async fn live(State(app): State<Arc<App>>, method: Method, uri: Uri) -> Response
 }
 async fn ready(State(app): State<Arc<App>>, method: Method, uri: Uri) -> Response<Body> {
     if !health_allowed(&app, &method) {
-        return reject_admission(&app, &method, &uri, "health_hidden_or_method");
+        return reject_admission(
+            &app,
+            &axum::http::HeaderMap::new(),
+            &method,
+            &uri,
+            "health_hidden_or_method",
+        );
     }
     let snapshot = app
         .snapshot
@@ -346,9 +367,8 @@ async fn proxy(State(app): State<Arc<App>>, mut request: Request<Body>) -> Respo
         .unwrap_or_else(|e| e.into_inner())
         .clone();
     let preplan = snapshot.config.plan(request.method(), request.uri().path());
-    if !app.gate.rate_allowed(&snapshot.config.admission) {
-        return reject_admission(&app, request.method(), request.uri(), "rate_limit");
-    }
+    // Reject unsupported protocols/transports before consuming the global rate-limit budget
+    // so retry storms on non-model endpoints (e.g. /v1/files) do not starve valid requests.
     if let Some(reason) = admission::headers_rejection(
         &snapshot.config.admission,
         preplan.protocol,
@@ -356,7 +376,22 @@ async fn proxy(State(app): State<Arc<App>>, mut request: Request<Body>) -> Respo
         request.headers(),
         request.uri().query(),
     ) {
-        return reject_admission(&app, request.method(), request.uri(), reason);
+        return reject_admission(
+            &app,
+            request.headers(),
+            request.method(),
+            request.uri(),
+            reason,
+        );
+    }
+    if !app.gate.rate_allowed(&snapshot.config.admission) {
+        return reject_admission(
+            &app,
+            request.headers(),
+            request.method(),
+            request.uri(),
+            "rate_limit",
+        );
     }
     let request_started = Instant::now();
     let started_at_ms = audit::now_ms();
@@ -386,6 +421,7 @@ async fn proxy(State(app): State<Arc<App>>, mut request: Request<Body>) -> Respo
         if snapshot.config.admission.strict {
             return reject_admission(
                 &app,
+                request.headers(),
                 request.method(),
                 request.uri(),
                 "invalid_request_target",
@@ -419,7 +455,13 @@ async fn proxy(State(app): State<Arc<App>>, mut request: Request<Body>) -> Respo
         {
             Ok(_) => {}
             Err(error) => {
-                return reject_admission(&app, request.method(), request.uri(), error.code);
+                return reject_admission(
+                    &app,
+                    request.headers(),
+                    request.method(),
+                    request.uri(),
+                    error.code,
+                );
             }
         }
     }
@@ -444,7 +486,13 @@ async fn proxy(State(app): State<Arc<App>>, mut request: Request<Body>) -> Respo
         {
             Ok(raw) => raw,
             Err(error) => {
-                return reject_admission(&app, request.method(), request.uri(), error.code);
+                return reject_admission(
+                    &app,
+                    request.headers(),
+                    request.method(),
+                    request.uri(),
+                    error.code,
+                );
             }
         };
         let value = match serde_json::from_slice::<Value>(&raw) {
@@ -452,13 +500,20 @@ async fn proxy(State(app): State<Arc<App>>, mut request: Request<Body>) -> Respo
             Ok(_) => {
                 return reject_admission(
                     &app,
+                    request.headers(),
                     request.method(),
                     request.uri(),
                     "invalid_body_envelope",
                 );
             }
             Err(_) => {
-                return reject_admission(&app, request.method(), request.uri(), "invalid_json");
+                return reject_admission(
+                    &app,
+                    request.headers(),
+                    request.method(),
+                    request.uri(),
+                    "invalid_json",
+                );
             }
         };
         decoded = Some((raw, value));

@@ -21,7 +21,9 @@ Transit 是一个长期运行的模型 HTTP 反向代理。请求先按路径选
 
 | 模块 | 职责 |
 | --- | --- |
-| config.rs | 配置类型、完整校验、路径选择和目录解析，不依赖运行中的服务 |
+| config.rs | 配置类型、完整校验、可热重载判定、路径选择和目录解析，不依赖运行中的服务 |
+| config_store.rs | 本地 TOML 原子写入、目录文件锁、有界历史版本留存与内存快照直接切换，无定时轮询 |
+| auth.rs | 可选的管理后台 HS256 Bearer 登录鉴权与常量时间口令校验 |
 | error.rs | 分类错误及本地 HTTP 错误表示 |
 | adapter.rs | Completions/Chat JSON 与 SSE、Qwen FIM 解析，不依赖 listener 或部署环境 |
 | proxy.rs | 请求编排、共享上游 client、headers/body、映射、限额、生命周期和错误摘要 |
@@ -41,7 +43,7 @@ Transit 是一个长期运行的模型 HTTP 反向代理。请求先按路径选
 
 ## 管理网页边界
 
-`dashboard.rs` 提供独立管理端口、`/static/*` 内嵌资源、统计查询和凭据名称映射 API。统计使用只读 SQLite 连接，名称写入使用同一线程内的受限写连接，不开放通用 SQL 或配置修改。看板使用相对链接，API 地址以静态模块 URL 推导出的看板根目录解析；反向代理负责剥离外部前缀，服务无需配置或信任转发前缀。`web/static/dashboard.js` 负责页面状态、查询与渲染；`web/static/locales.js` 集中声明语言、地区格式和所有文案，`web/static/i18n.js` 负责语言选择、浏览器偏好、插值和静态属性翻译。页面通过稳定文案键引用配置，不在业务分支中判断中英文。静态 DOM 使用 `data-i18n` 声明，动态视图在语言变化时使用已有数据重绘；可读标签和机器字段分开，原始记录始终保真。
+`dashboard.rs` 提供独立管理端口、`/static/*` 内嵌资源、统计查询、凭据名称映射和配置管理 API。统计使用只读 SQLite 连接，名称写入使用同一线程内的受限写连接，不开放通用 SQL。`config_edit=true` 时配置管理 API 复用 `Config` 校验与 `reload_compatible` 检查，通过 `ConfigStore` 加目录文件锁后原子替换 `transit.toml`，在 `<config_dir>/history/` 保留最近 20 个版本供回滚，并直接替换 `Arc<Snapshot>` 热生效；不提供数据库或定时轮询。可选 `[dashboard.auth]`（或 `TRANSIT_AUTH_*` 环境变量）保护管理 API；环境变量注入的凭据只作用于运行时内存，不写回配置文件或历史快照。看板使用相对链接，API 地址以静态模块 URL 推导出的看板根目录解析；反向代理负责剥离外部前缀，服务无需配置或信任转发前缀。`web/static/dashboard.js` 负责页面状态、查询与渲染，`web/static/config.js` 负责配置编辑，`web/static/auth.js` 管理登录态；`web/static/locales.js` 集中声明语言、地区格式和所有文案，`web/static/i18n.js` 负责语言选择、浏览器偏好、插值和静态属性翻译。页面通过稳定文案键引用配置，不在业务分支中判断中英文。静态 DOM 使用 `data-i18n` 声明，动态视图在语言变化时使用已有数据重绘；可读标签和机器字段分开，原始记录始终保真。
 
 语言是浏览器端偏好，不加入服务的 provider/TOML 配置，也不修改审计数据。新语言在文案表中注册并提供相同键及插值参数即可，切换控件从注册表生成。全部资源遵循同源 CSP；语言逻辑不接触上游认证或代理转发。静态资源随 release 编译更新，新增语言或修改文案需要重建可执行文件。
 

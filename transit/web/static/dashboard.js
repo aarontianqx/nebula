@@ -6,6 +6,13 @@ import {
   languages,
   applyTranslations,
 } from "./i18n.js";
+import {
+  bearerToken,
+  saveSession,
+  clearSession,
+  currentUsername,
+} from "./auth.js";
+import { setupConfigManager } from "./config.js";
 const dashboardRoot = new URL("../", import.meta.url);
 const $ = (id) => document.getElementById(id);
 let number, compact, decimal, labels;
@@ -106,16 +113,18 @@ function notify(message) {
   $("error").textContent = message || "";
 }
 class UiError extends Error {
-  constructor(key, values = {}) {
-    super(key);
+  constructor(key, values = {}, serverMessage = null) {
+    super(serverMessage || key);
     this.key = key;
     this.values = values;
+    this.serverMessage = serverMessage;
   }
 }
 function apiErrorKey(status) {
   return (
     {
       400: "error.badRequest",
+      401: "error.unauthorized",
       403: "error.forbidden",
       404: "error.notFound",
       503: "error.unavailable",
@@ -123,28 +132,124 @@ function apiErrorKey(status) {
   );
 }
 function errorText(error) {
+  if (error?.serverMessage) return error.serverMessage;
   if (error instanceof UiError) return t(error.key, error.values);
-  if (error.name === "AbortError") return t("error.timeout");
+  if (error?.name === "AbortError") return t("error.timeout");
   if (error instanceof TypeError) return t("error.network");
-  return t("error.unexpected");
+  return error?.message || t("error.unexpected");
 }
 async function fetchJson(url, options = {}) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 8000);
   try {
+    const token = bearerToken();
+    const headers = new Headers(options.headers || {});
+    if (token && url !== "api/auth/login")
+      headers.set("authorization", `Bearer ${token}`);
     const response = await fetch(new URL(url, dashboardRoot), {
       ...options,
+      headers,
       signal: controller.signal,
       cache: "no-store",
     });
-    if (!response.ok)
-      throw new UiError(apiErrorKey(response.status), {
-        status: response.status,
-      });
+    if (!response.ok) {
+      const body = await response.json().catch(() => null);
+      if (response.status === 401 && url !== "api/auth/login")
+        handleUnauthorized();
+      throw new UiError(
+        apiErrorKey(response.status),
+        { status: response.status },
+        body?.error || null,
+      );
+    }
     return await response.json();
   } finally {
     clearTimeout(timer);
   }
+}
+
+let authenticated = false;
+function showLogin() {
+  authenticated = false;
+  document.body.classList.add("auth-locked");
+  setText("current-user", "");
+  $("login-feedback").textContent = "";
+  if (!$("login-dialog").open) $("login-dialog").showModal();
+  setTimeout(() => $("login-username").focus(), 0);
+}
+function handleUnauthorized() {
+  clearSession();
+  for (const id of ["detail", "key-manager", "config-manager"]) {
+    if ($(id).open) $(id).close();
+  }
+  showLogin();
+}
+function completeLogin(username, reload = true) {
+  authenticated = true;
+  document.body.classList.remove("auth-locked");
+  if ($("login-dialog").open) $("login-dialog").close();
+  const name = username || currentUsername();
+  const localMode = name === "local";
+  setText("current-user", localMode ? "" : name);
+  setText("admin-avatar", localMode ? "⚙" : (name || "A").slice(0, 1).toUpperCase());
+  document.querySelector(".admin-dropdown-user").hidden = localMode;
+  document.querySelector(".admin-dropdown-divider").hidden = localMode;
+  $("logout-button").hidden = localMode;
+  if (reload) load();
+}
+$("login-dialog").addEventListener("cancel", (event) => event.preventDefault());
+$("login-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const username = $("login-username").value.trim();
+  const password = $("login-password").value;
+  if (!username || !password) {
+    $("login-feedback").textContent = t("auth.required");
+    return;
+  }
+  $("login-submit").disabled = true;
+  $("login-feedback").textContent = "";
+  try {
+    const result = await fetchJson("api/auth/login", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ username, password }),
+    });
+    saveSession(result);
+    $("login-password").value = "";
+    completeLogin(result.username);
+  } catch (error) {
+    $("login-feedback").textContent = errorText(error);
+  } finally {
+    $("login-submit").disabled = false;
+  }
+});
+$("logout-button").addEventListener("click", () => {
+  clearSession();
+  handleUnauthorized();
+});
+
+function closeAdminMenu() {
+  $("admin-dropdown").hidden = true;
+  $("admin-menu-toggle").setAttribute("aria-expanded", "false");
+}
+$("admin-menu-toggle").addEventListener("click", (event) => {
+  event.stopPropagation();
+  const opening = $("admin-dropdown").hidden;
+  if (!opening) {
+    closeAdminMenu();
+    return;
+  }
+  $("admin-dropdown").hidden = false;
+  $("admin-menu-toggle").setAttribute("aria-expanded", "true");
+});
+document.addEventListener("click", (event) => {
+  if (!$("admin-menu").contains(event.target)) closeAdminMenu();
+});
+document.addEventListener("keydown", (event) => {
+  if (event.key === "Escape" && !$("admin-dropdown").hidden) closeAdminMenu();
+});
+for (const button of $("admin-dropdown").querySelectorAll("button[role='menuitem']")) {
+  button.addEventListener("click", closeAdminMenu);
 }
 function filters() {
   const to =
@@ -1754,10 +1859,12 @@ $("from").value = localInput(Date.now() - 86400000);
 $("to").value = localInput(Date.now());
 setInterval(() => {
   if (
+    authenticated &&
     $("auto").checked &&
     !document.hidden &&
     !$("detail").open &&
     !$("key-manager").open &&
+    !$("config-manager").open &&
     !activeFilter &&
     !busy
   )
@@ -1831,5 +1938,13 @@ for (const [code, definition] of Object.entries(languages)) {
   $("language-switch").append(button);
 }
 window.addEventListener("transit:languagechange", renderLanguage);
+setupConfigManager({ fetchJson, element, t, date, applyTranslations });
 renderLanguage();
-load();
+(async () => {
+  try {
+    const me = await fetchJson("api/auth/me");
+    completeLogin(me.username);
+  } catch {
+    showLogin();
+  }
+})();

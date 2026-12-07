@@ -1,8 +1,10 @@
 mod adapter;
 mod admission;
 mod audit;
+mod auth;
 mod capture;
 mod config;
+mod config_store;
 mod dashboard;
 mod error;
 mod identity;
@@ -15,11 +17,19 @@ mod server;
 
 use clap::{Parser, Subcommand};
 use config::{Config, Snapshot};
+use config_store::ConfigStore;
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, atomic::Ordering},
     time::Duration,
 };
+
+fn load_runtime_config(path: &Path) -> Result<Config, String> {
+    let mut config = Config::load(path)?;
+    config::apply_auth_env(&mut config);
+    config.validate()?;
+    Ok(config)
+}
 
 #[derive(Parser)]
 #[command(
@@ -60,7 +70,7 @@ async fn run() -> Result<(), String> {
         }
         None => config::default_config_path()?,
     };
-    let initial = Config::load(&path)?;
+    let initial = load_runtime_config(&path)?;
     if !serve {
         println!(
             "Configuration valid: {} (default provider: {}; providers: {}; routes: {})",
@@ -115,20 +125,8 @@ async fn run() -> Result<(), String> {
         .local_addr()
         .map_err(|e| format!("cannot read listener address: {e}"))?;
     let grace = Duration::from_secs(initial.server.shutdown_grace_seconds);
-    let (dashboard_server, dashboard_guard) = if initial.dashboard.enabled {
-        let listener = tokio::net::TcpListener::bind(initial.dashboard.listen)
-            .await
-            .map_err(|e| format!("cannot bind dashboard {}: {e}", initial.dashboard.listen))?;
-        let (reader, guard) = dashboard::initialize(&initial.audit)?;
-        tracing::info!(event="dashboard_started",listen=%initial.dashboard.listen);
-        eprintln!(
-            "transit dashboard listening on {}",
-            initial.dashboard.listen
-        );
-        (Some((listener, dashboard::router(reader))), Some(guard))
-    } else {
-        (None, None)
-    };
+    let dashboard_listen = initial.dashboard.listen;
+    let dashboard_enabled = initial.dashboard.enabled;
     let app = proxy::App::new(
         Snapshot {
             generation: 1,
@@ -139,6 +137,48 @@ async fn run() -> Result<(), String> {
         observations,
         capture,
     );
+    let (dashboard_server, dashboard_guard) = if dashboard_enabled {
+        let snapshot = app
+            .snapshot
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let listener = tokio::net::TcpListener::bind(dashboard_listen)
+            .await
+            .map_err(|e| format!("cannot bind dashboard {dashboard_listen}: {e}"))?;
+        let audit_settings = snapshot.config.audit.clone();
+        let (reader, guard) =
+            tokio::task::spawn_blocking(move || dashboard::initialize(&audit_settings))
+                .await
+                .map_err(|_| "dashboard initialization task panicked")??;
+        let store = snapshot
+            .config
+            .dashboard
+            .config_edit
+            .then(|| Arc::new(ConfigStore::new(path.clone())));
+        if store.is_some()
+            && !dashboard_listen.ip().is_loopback()
+            && !snapshot.config.dashboard.auth.enabled
+        {
+            tracing::warn!(
+                event = "dashboard_config_edit_unauthenticated",
+                listen = %dashboard_listen,
+                message = "dashboard listens on a non-loopback address with config_edit enabled and auth disabled; enable [dashboard.auth] or set dashboard.config_edit=false"
+            );
+        }
+        let router = dashboard::router(dashboard::DashboardContext {
+            reader,
+            store,
+            config_path: path.clone(),
+            app: app.clone(),
+            auth: auth::Authenticator::new(snapshot.config.dashboard.auth.clone()),
+        });
+        tracing::info!(event="dashboard_started",listen=%dashboard_listen);
+        eprintln!("transit dashboard listening on {dashboard_listen}");
+        (Some((listener, router)), Some(guard))
+    } else {
+        (None, None)
+    };
     tracing::info!(event="startup",config_path=%path.display(),log_directory=%directory.display(),listen=%address,config_generation=1,default_provider=%app.snapshot.read().unwrap_or_else(|e|e.into_inner()).config.default_provider);
     eprintln!(
         "transit listening on {address}; config: {}; logs: {} (UTC daily JSONL)",
@@ -288,15 +328,12 @@ async fn signals(app: Arc<proxy::App>, path: PathBuf) -> Result<(), String> {
             _=interrupt.recv()=>{app.stopping.cancel();return Ok(())},
             _=hangup.recv()=>{
                 let path=path.clone();
-                match tokio::task::spawn_blocking(move||Config::load(&path)).await {
+                match tokio::task::spawn_blocking(move||load_runtime_config(&path)).await {
                     Ok(Ok(config))=>{
-                        let mut current=app.snapshot.write().unwrap_or_else(|e|e.into_inner());
-                        if config.server!=current.config.server || config.dashboard!=current.config.dashboard || config.audit!=current.config.audit || config.capture.directory!=current.config.capture.directory || config.logging.restart_settings()!=current.config.logging.restart_settings(){tracing::warn!(event="reload_rejected",config_generation=current.generation,reason="server, dashboard, audit, capture directory and logging infrastructure settings require restart");continue}
-                        let generation=current.generation+1;
-                        *app.capture.settings.write().unwrap_or_else(|e|e.into_inner())=config.capture.clone();
-                        *app.logs.settings.write().unwrap_or_else(|e|e.into_inner())=config.logging.clone();
-                        *current=Arc::new(Snapshot{generation,config});
-                        tracing::info!(event="reload_completed",config_generation=generation,default_provider=%current.config.default_provider);
+                        let generation=app.snapshot.read().unwrap_or_else(|e|e.into_inner()).generation+1;
+                        if let Err(error)=config_store::apply_snapshot(&app,config,generation){
+                            tracing::warn!(event="reload_rejected",config_generation=generation-1,message=%error);
+                        }
                     },
                     Ok(Err(error))=>tracing::warn!(event="reload_failed",message=%error),
                     Err(error)=>tracing::error!(event="reload_task_failed",cancelled=error.is_cancelled()),

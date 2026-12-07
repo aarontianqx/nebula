@@ -36,7 +36,7 @@ Unix 新建私有目录权限 0700，文件 0600，不改写已有目录/文件�
 | WARN | 上游 4xx、本地参数拒绝、无效 reload、容量拒绝、无法分类的连接失败、清理失败、reasoning-only 空补全 |
 | ERROR | 上游 5xx、连接/超时、转换/截断、内部任务或日志基础设施错误 |
 
-准入拒绝逐条记录 INFO `admission_rejected`，包含 method、request_path、status=404 和 reason；路径不含 query/scheme/host、不解码，最多保留 1024 个字符，超出追加 `...[truncated]`。reason 区分未识别协议、认证格式、方法、Content-Type、压缩、限流、无效 JSON、基本结构、body 读取/大小限制及隐藏的健康接口，不记录认证值、headers 或 body。拒绝仍不写审计表、不向客户端附加请求 ID；每 10 秒另以 `admission_rejections` 汇总（含隐藏健康接口）。逐条事件受 logging.level 控制，日志只能保存在私有目录。
+准入拒绝逐条记录 INFO `admission_rejected`，包含 method、request_path、status=404、reason、has_credential 和 credential_hash（凭据 SHA-256，无凭据时为空字符串）；路径不含 query/scheme/host、不解码，最多保留 1024 个字符，超出追加 `...[truncated]`。reason 区分未识别协议、认证格式、方法、Content-Type、压缩、限流、无效 JSON、基本结构、body 读取/大小限制及隐藏的健康接口，不记录原始认证值、headers 或 body。严格模式下先执行协议、传输与认证头格式检查，再执行全局限流：不支持的协议（如 `/v1/files`）直接返回空 404，不消耗限流配额。拒绝仍不写审计表、不向客户端附加请求 ID；每 10 秒另以 `admission_rejections` 汇总（含隐藏健康接口）。逐条事件受 logging.level 控制，日志只能保存在私有目录。
 
 request_id 是 Transit 生成的 UUID，经 X-Transit-Request-Id 返回。日志按需包含 provider、rule_id、config_generation、method、adapter、请求/实际模型、状态、outcome、error_code、stage、耗时、首个上游 body 字节时间和上下行字节数。request_started 还记录选中的 request_profile 名称，不输出 profile 参数值。request_started/request_finished 均记录 request_path（客户端入口）和 upstream_path（应用前缀剥离、base_path 或路径覆盖后的上游路径），不含 query、scheme、host；不解码路径，每个字段最多保留 1024 个字符，超出追加 ...[truncated]。历史日志没有这些字段，不能补全过去的路径统计。
 
@@ -92,6 +92,11 @@ SIGTERM/SIGINT 开始 drain，默认 grace=180 秒，停止接收新连接/请�
 - `GET /api/credentials`：最多 500 个已出现或已有名称的 credential_hash，附名称、请求数和最近请求时间。
 - `PUT /api/credentials/<credential_hash>`：JSON body 为 `{"key_name":"..."}`，新增或更新名称；hash 必须是 64 位小写十六进制，名称去除首尾空白后为 1–64 个字符且不含控制字符。
 - `DELETE /api/credentials/<credential_hash>`：删除名称映射，不删除请求；后续显示回退为 hash。映射独立于请求保留期，重命名通过查询关联同步作用于历史记录。
+- `POST /api/auth/login`：JSON body 为 `{"username":"...","password":"..."}`，仅在启用 `dashboard.auth` 时可用，返回 HS256 Bearer Token（`access_token`、`expires_in`、`username`）；`GET /api/auth/me` 返回当前登录用户（未启用鉴权时为 `local`）。
+- `GET /api/config`：读取当前磁盘 `transit.toml`、当前生效 `version` 及 `auth_enabled` / `config_edit_enabled`；返回 JSON 中 `dashboard.auth.password` / `secret` 始终脱敏为空字符串。
+- `POST /api/config/validate`：JSON body 为 `{"config":{...},"note":""}`，执行完整 `Config` 校验与 `reload_compatible` 检查；修改了需重启的 `server`、`dashboard`、`audit`、`capture.directory` 或日志基础设施参数时返回 400 并提示原因。
+- `POST /api/config`：校验通过后原子替换 `transit.toml`，将变更前后配置与元数据（版本号、时间、操作者、备注）写入 `<config_dir>/history/vNNNN-<timestamp>.{toml,json}`，最多保留最近 20 个版本，随后立即切换内存配置快照；同目录 `.edit.lock` 串行化并发发布。
+- `GET /api/config/versions`、`GET /api/config/versions/<version>`、`POST /api/config/rollback`（body `{"version":N,"note":"..."}`）：查看历史版本或将历史版本作为新版本重新发布。手动编辑 `transit.toml` 并发送 SIGHUP 仍然可用。
 
 看板首页为 `/`，编译内嵌的 CSS、JavaScript 和语言文件统一放在 `/static/*`。首页链接及资源使用相对地址，API 地址以当前模块 URL 的上一级（看板根目录）为基准；不读取或信任 `X-Forwarded-Prefix`，无需 base_path 配置。同一实例支持 `:8788/` 直连、独立域名的 `/` 和任意反向代理前缀，Transit 始终处理无前缀的路径。
 
@@ -114,9 +119,9 @@ Token 汇总、趋势与模型分布只累加完整用量，缺失不作零估�
 
 SQLite 使用独立线程，不访问上游。统计查询使用只读连接并设置 `query_only=ON`；名称映射使用同一线程内的受限写连接，只能执行固定 upsert/delete，写锁等待最多 2 秒。队列最多等待 8 个任务，单任务从入队开始最多 3 秒，SQLite progress handler 中断超时查询，读锁等待最多 100ms；HTTP 等待最多 4 秒，满队列或失败返回 503。查询使用现有时间索引、有限返回量和 2 MiB SQLite page cache；大量历史查询仍会消耗共享磁盘/CPU，管理端口限制 64 个连接，不能作为无限并发分析接口。
 
-管理响应禁止浏览器缓存和跨站 iframe，使用仅同源静态资源的 CSP；不开放 CORS，拒绝 `Sec-Fetch-Site: cross-site`，Host 只接受 IP 地址或 localhost，以减少浏览器跨站读取和 DNS rebinding 风险。反向代理使用域名入口时，应保留同源路径并将转发 Host 改为管理监听 IP。网页用文本节点展示数据库字段，不将模型名、错误摘要或 key_name 当作 HTML。
+管理响应禁止浏览器缓存和跨站 iframe，使用仅同源静态资源的 CSP；不开放 CORS，拒绝 `Sec-Fetch-Site: cross-site`，Host 只接受 IP 地址、localhost 或显式配置的 `dashboard.auth.allowed_hosts`，以减少浏览器跨站读取和 DNS rebinding 风险。反向代理使用域名入口时，应保留同源路径并将转发 Host 改为管理监听 IP，或将域名加入 `allowed_hosts`。网页用文本节点展示数据库字段，不将模型名、错误摘要或 key_name 当作 HTML。
 
-管理端口不提供身份认证，记录包含私有模型/provider/path、错误信息和凭据身份名称，写接口可修改名称映射。默认绑定本机；远程使用受控内网/VPN、SSH 隧道或有认证的反向代理，不直接发布公网。退出时与代理一起停止接纳新连接，再结束数据库线程；管理故障记录 dashboard_query_failed 或 dashboard_write_failed，监听失败或管理 server 异常退出会使服务显式失败。
+管理端口默认不启用身份认证，适用于本机单用户；记录包含私有模型/provider/path、错误信息和凭据身份名称，写接口可修改名称映射与 `transit.toml`。绑定非本机地址且开启 `config_edit` 而未启用 `auth` 时，启动会输出 `dashboard_config_edit_unauthenticated` 警告；远程使用应启用 `[dashboard.auth]`（或注入 `TRANSIT_AUTH_USERNAME` / `TRANSIT_AUTH_PASSWORD` / `TRANSIT_AUTH_SECRET`）、设置 `dashboard.config_edit=false`，或使用受控内网/VPN、SSH 隧道与有认证的反向代理，不直接发布公网。退出时与代理一起停止接纳新连接，再结束数据库线程；管理故障记录 dashboard_query_failed 或 dashboard_write_failed，监听失败或管理 server 异常退出会使服务显式失败。
 
 ## 请求响应抓取
 

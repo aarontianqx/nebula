@@ -1,3 +1,5 @@
+mod common;
+
 use rusqlite::{Connection, params};
 use serde_json::Value;
 use std::{
@@ -109,7 +111,9 @@ origin="http://127.0.0.1:1"
             service.child.try_wait().unwrap().is_none(),
             "service exited"
         );
-        if TcpStream::connect(address).is_ok() {
+        if TcpStream::connect(address).is_ok()
+            && get(address, "/", "").2.contains("Transit · 请求观测")
+        {
             break;
         }
         assert!(Instant::now() < deadline);
@@ -515,6 +519,8 @@ origin="http://127.0.0.1:1"
         ("/static/dashboard.js", "./i18n.js"),
         ("/static/i18n.js", "./locales.js"),
         ("/static/locales.js", "export const languages"),
+        ("/static/config.js", "setupConfigManager"),
+        ("/static/auth.js", "bearerToken"),
     ] {
         let (code, headers, script) = get(address, path, "");
         assert_eq!(code, 200, "{path}");
@@ -549,13 +555,7 @@ origin="http://127.0.0.1:1"
     );
     #[cfg(unix)]
     {
-        assert!(
-            Command::new("kill")
-                .args(["-TERM", &service.child.id().to_string()])
-                .status()
-                .unwrap()
-                .success()
-        );
+        common::send_signal(service.child.id(), libc::SIGTERM);
         let deadline = Instant::now() + Duration::from_secs(8);
         loop {
             if let Some(status) = service.child.try_wait().unwrap() {
@@ -566,4 +566,241 @@ origin="http://127.0.0.1:1"
             thread::sleep(Duration::from_millis(20));
         }
     }
+}
+
+fn spawn_service(toml: &str) -> (Service, std::net::SocketAddr, std::net::SocketAddr) {
+    let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy_address = proxy.local_addr().unwrap();
+    let dashboard = TcpListener::bind("127.0.0.1:0").unwrap();
+    let dashboard_address = dashboard.local_addr().unwrap();
+    let directory = std::env::temp_dir().join(format!("transit-console-{}", uuid::Uuid::new_v4()));
+    fs::create_dir(&directory).unwrap();
+    let rendered = toml
+        .replace("{PROXY_ADDR}", &proxy_address.to_string())
+        .replace("{DASHBOARD_ADDR}", &dashboard_address.to_string())
+        .replace("{DIR}", &directory.display().to_string());
+    let config_path = directory.join("transit.toml");
+    fs::write(&config_path, rendered).unwrap();
+    drop(proxy);
+    drop(dashboard);
+    let child = Command::new(env!("CARGO_BIN_EXE_transit"))
+        .args(["serve", "--config"])
+        .arg(&config_path)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut service = Service { child, directory };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        assert!(
+            service.child.try_wait().unwrap().is_none(),
+            "service exited"
+        );
+        if TcpStream::connect(dashboard_address).is_ok()
+            && get(dashboard_address, "/", "")
+                .2
+                .contains("Transit · 请求观测")
+        {
+            return (service, proxy_address, dashboard_address);
+        }
+        assert!(Instant::now() < deadline, "service did not start");
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn post_json(
+    address: std::net::SocketAddr,
+    path: &str,
+    extra: &str,
+    value: &Value,
+) -> (u16, Value) {
+    let (code, _, body) = send(address, "POST", path, extra, &value.to_string());
+    let parsed = serde_json::from_str(&body).unwrap_or(Value::Null);
+    (code, parsed)
+}
+
+#[test]
+fn console_config_publish_hot_reloads_toml_and_supports_rollback() {
+    let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
+    let upstream_addr = upstream.local_addr().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    let fixture = thread::spawn(move || {
+        for _ in 0..2 {
+            let (mut conn, _) = upstream.accept().unwrap();
+            conn.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            loop {
+                let n = conn.read(&mut chunk).unwrap();
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let headers = String::from_utf8_lossy(&buf[..pos]);
+                    let len: usize = headers
+                        .lines()
+                        .find(|l| l.to_ascii_lowercase().starts_with("content-length:"))
+                        .and_then(|l| l.split_once(':'))
+                        .and_then(|(_, v)| v.trim().parse().ok())
+                        .unwrap_or(0);
+                    if buf.len() >= pos + 4 + len {
+                        let body: Value =
+                            serde_json::from_slice(&buf[pos + 4..pos + 4 + len]).unwrap();
+                        tx.send(body["model"].as_str().unwrap_or("").to_string())
+                            .unwrap();
+                        break;
+                    }
+                }
+            }
+            write!(conn, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}").unwrap();
+        }
+    });
+
+    let toml = format!(
+        r#"version = 1
+default_provider = "fixture"
+[server]
+listen = "{{PROXY_ADDR}}"
+[logging]
+directory = "{{DIR}}/logs"
+[audit]
+enabled = true
+database = "{{DIR}}/audit.sqlite3"
+[dashboard]
+enabled = true
+listen = "{{DASHBOARD_ADDR}}"
+[providers.fixture]
+origin = "http://{upstream_addr}"
+[providers.fixture.model_aliases]
+fast = "model-a"
+"#
+    );
+    let (service, proxy_addr, dash_addr) = spawn_service(&toml);
+
+    let (code, _, me) = get(dash_addr, "/api/auth/me", "");
+    assert_eq!(code, 200);
+    assert_eq!(
+        serde_json::from_str::<Value>(&me).unwrap()["username"],
+        "local"
+    );
+
+    let (code, _, active) = get(dash_addr, "/api/config", "");
+    assert_eq!(code, 200, "{active}");
+    let active: Value = serde_json::from_str(&active).unwrap();
+    assert_eq!(active["version"], 1);
+    assert_eq!(active["config_edit_enabled"], true);
+
+    let mut updated = active["config"].clone();
+    updated["providers"]["fixture"]["model_aliases"]["fast"] = Value::String("model-b".into());
+    let (code, published) = post_json(
+        dash_addr,
+        "/api/config",
+        "",
+        &serde_json::json!({"config": updated, "note": "switch alias"}),
+    );
+    assert_eq!(code, 200, "{published}");
+    assert_eq!(published["version"], 2);
+    let on_disk = fs::read_to_string(service.directory.join("transit.toml")).unwrap();
+    assert!(on_disk.contains("model-b"));
+
+    let body = r#"{"model":"fast","messages":[]}"#;
+    let mut conn = TcpStream::connect(proxy_addr).unwrap();
+    write!(conn, "POST /v1/chat/completions HTTP/1.1\r\nHost: {proxy_addr}\r\nAuthorization: Bearer fixture\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+    let mut resp = String::new();
+    conn.read_to_string(&mut resp).unwrap();
+    assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
+    assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), "model-b");
+
+    let mut restart_change = published["config"].clone();
+    restart_change["server"]["max_in_flight"] = Value::from(128);
+    let (code, err) = post_json(
+        dash_addr,
+        "/api/config",
+        "",
+        &serde_json::json!({"config": restart_change, "note": ""}),
+    );
+    assert_eq!(code, 400, "{err}");
+    assert!(err["error"].as_str().unwrap().contains("重启"));
+
+    let (code, rolled) = post_json(
+        dash_addr,
+        "/api/config/rollback",
+        "",
+        &serde_json::json!({"version": 1, "note": ""}),
+    );
+    assert_eq!(code, 200, "{rolled}");
+    assert_eq!(rolled["version"], 3);
+    let on_disk = fs::read_to_string(service.directory.join("transit.toml")).unwrap();
+    assert!(on_disk.contains("model-a") && !on_disk.contains("model-b"));
+
+    let mut conn = TcpStream::connect(proxy_addr).unwrap();
+    write!(conn, "POST /v1/chat/completions HTTP/1.1\r\nHost: {proxy_addr}\r\nAuthorization: Bearer fixture\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+    let mut resp = String::new();
+    conn.read_to_string(&mut resp).unwrap();
+    assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
+    assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), "model-a");
+    fixture.join().unwrap();
+
+    let (_, _, history) = get(dash_addr, "/api/config/versions", "");
+    let versions = serde_json::from_str::<Value>(&history).unwrap()["versions"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(versions.len(), 3);
+}
+
+#[test]
+fn dashboard_auth_protects_api_and_redacts_config_secrets() {
+    let toml = r#"version = 1
+default_provider = "fixture"
+[server]
+listen = "{PROXY_ADDR}"
+[logging]
+directory = "{DIR}/logs"
+[audit]
+enabled = true
+database = "{DIR}/audit.sqlite3"
+[dashboard]
+enabled = true
+listen = "{DASHBOARD_ADDR}"
+[dashboard.auth]
+enabled = true
+username = "admin"
+password = "fixture-password"
+secret = "0123456789abcdef0123456789abcdef"
+[providers.fixture]
+origin = "http://127.0.0.1:1"
+"#;
+    let (_service, _proxy_addr, dash_addr) = spawn_service(toml);
+    assert_eq!(get(dash_addr, "/api/stats", "").0, 401);
+    assert_eq!(
+        post_json(
+            dash_addr,
+            "/api/auth/login",
+            "",
+            &serde_json::json!({"username": "admin", "password": "wrong"}),
+        )
+        .0,
+        401
+    );
+    let (code, login) = post_json(
+        dash_addr,
+        "/api/auth/login",
+        "",
+        &serde_json::json!({"username": "admin", "password": "fixture-password"}),
+    );
+    assert_eq!(code, 200, "{login}");
+    let auth = format!(
+        "Authorization: Bearer {}\r\n",
+        login["access_token"].as_str().unwrap()
+    );
+    assert_eq!(get(dash_addr, "/api/stats", &auth).0, 200);
+    let (code, _, config) = get(dash_addr, "/api/config", &auth);
+    assert_eq!(code, 200, "{config}");
+    let config: Value = serde_json::from_str(&config).unwrap();
+    assert_eq!(config["auth_enabled"], true);
+    assert_eq!(config["config"]["dashboard"]["auth"]["password"], "");
+    assert_eq!(config["config"]["dashboard"]["auth"]["secret"], "");
 }

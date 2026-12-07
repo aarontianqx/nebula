@@ -1,12 +1,17 @@
 //! Management surface. SQLite work never runs on the proxy runtime.
-use crate::config::{Audit, default_state_dir};
+use crate::{
+    auth::{AdminSubject, Authenticator, LoginRequest, require_auth},
+    config::{Audit, Config, default_state_dir},
+    config_store::ConfigStore,
+    proxy::App,
+};
 use axum::{
-    Json, Router,
+    Extension, Json, Router,
     extract::{DefaultBodyLimit, Path, Query, Request, State},
     http::{StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::{get, put},
+    routing::{get, post, put},
 };
 use rusqlite::{
     Connection, OpenFlags, params_from_iter,
@@ -16,11 +21,21 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     net::IpAddr,
-    sync::mpsc,
+    path::PathBuf,
+    sync::{Arc, mpsc},
     thread,
     time::{Duration, Instant},
 };
 use tokio::sync::oneshot;
+
+#[derive(Clone)]
+pub struct DashboardContext {
+    pub reader: Reader,
+    pub store: Option<Arc<ConfigStore>>,
+    pub config_path: PathBuf,
+    pub app: Arc<App>,
+    pub auth: Authenticator,
+}
 
 const WINDOW_MS: i64 = 366 * 86_400_000;
 const BUCKET_MINUTES: [i64; 14] = [
@@ -494,7 +509,28 @@ fn statistics(connection: &Connection, filters: &Filters) -> rusqlite::Result<Va
     )
 }
 
-pub fn router(reader: Reader) -> Router {
+pub fn router(context: DashboardContext) -> Router {
+    let protected = Router::new()
+        .route("/api/auth/me", get(me))
+        .route("/api/stats", get(stats))
+        .route("/api/requests/{id}", get(detail))
+        .route("/api/credentials", get(credentials))
+        .route(
+            "/api/credentials/{hash}",
+            put(set_credential_name).delete(remove_credential_name),
+        )
+        .route("/api/config", get(current_config).post(publish_config))
+        .route("/api/config/validate", post(validate_config))
+        .route("/api/config/rollback", post(rollback_config))
+        .route("/api/config/versions", get(config_versions))
+        .route("/api/config/versions/{version}", get(config_version_detail))
+        .layer(DefaultBodyLimit::max(1024 * 1024))
+        .layer(middleware::from_fn_with_state(
+            context.auth.clone(),
+            require_auth,
+        ))
+        .with_state(context.clone());
+
     Router::new()
         .route(
             "/",
@@ -533,6 +569,24 @@ pub fn router(reader: Reader) -> Router {
             }),
         )
         .route(
+            "/static/config.js",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+                    include_str!("../web/static/config.js"),
+                )
+            }),
+        )
+        .route(
+            "/static/auth.js",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+                    include_str!("../web/static/auth.js"),
+                )
+            }),
+        )
+        .route(
             "/static/i18n.js",
             get(|| async {
                 (
@@ -550,35 +604,47 @@ pub fn router(reader: Reader) -> Router {
                 )
             }),
         )
-        .route("/api/stats", get(stats))
-        .route("/api/requests/{id}", get(detail))
-        .route("/api/credentials", get(credentials))
-        .route(
-            "/api/credentials/{hash}",
-            put(set_credential_name).delete(remove_credential_name),
-        )
+        .route("/api/auth/login", post(login))
+        .merge(protected)
         .fallback(|| async { StatusCode::NOT_FOUND })
-        .layer(DefaultBodyLimit::max(1024))
-        .layer(middleware::from_fn(private_headers))
-        .with_state(reader)
+        .layer(DefaultBodyLimit::max(8192))
+        .layer(middleware::from_fn_with_state(
+            context.auth.clone(),
+            private_headers,
+        ))
+        .with_state(context)
 }
+
+async fn login(
+    State(context): State<DashboardContext>,
+    Json(input): Json<LoginRequest>,
+) -> Result<Json<crate::auth::TokenResponse>, (StatusCode, Json<Value>)> {
+    let response = context.auth.login(&input)?;
+    tracing::info!(event = "dashboard_login", username = %response.username);
+    Ok(Json(response))
+}
+
+async fn me(Extension(subject): Extension<AdminSubject>) -> Json<Value> {
+    Json(json!({"username":subject.0}))
+}
+
 async fn stats(
-    State(reader): State<Reader>,
+    State(context): State<DashboardContext>,
     Query(mut filters): Query<Filters>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     filters
         .validate()
         .map_err(|s| api_error(StatusCode::BAD_REQUEST, s))?;
-    reader.read(Read::Stats(filters)).await.map(Json)
+    context.reader.read(Read::Stats(filters)).await.map(Json)
 }
 async fn detail(
-    State(reader): State<Reader>,
+    State(context): State<DashboardContext>,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     if uuid::Uuid::parse_str(&id).is_err() {
         return Err(api_error(StatusCode::BAD_REQUEST, "无效的请求 ID"));
     }
-    let value = reader.read(Read::Detail(id)).await?;
+    let value = context.reader.read(Read::Detail(id)).await?;
     if value.is_null() {
         return Err(api_error(
             StatusCode::NOT_FOUND,
@@ -588,12 +654,12 @@ async fn detail(
     Ok(Json(value))
 }
 async fn credentials(
-    State(reader): State<Reader>,
+    State(context): State<DashboardContext>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    reader.read(Read::Credentials).await.map(Json)
+    context.reader.read(Read::Credentials).await.map(Json)
 }
 async fn set_credential_name(
-    State(reader): State<Reader>,
+    State(context): State<DashboardContext>,
     Path(hash): Path<String>,
     Json(input): Json<CredentialName>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
@@ -606,7 +672,8 @@ async fn set_credential_name(
             "Key 名称须为 1 至 64 个字符，且不能包含控制字符",
         ));
     }
-    reader
+    context
+        .reader
         .write(Write::SetCredentialName {
             hash: hash.clone(),
             name: key_name.to_string(),
@@ -615,14 +682,240 @@ async fn set_credential_name(
     Ok(Json(json!({"credential_hash":hash,"key_name":key_name})))
 }
 async fn remove_credential_name(
-    State(reader): State<Reader>,
+    State(context): State<DashboardContext>,
     Path(hash): Path<String>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     validate_credential_hash(&hash)?;
-    reader
+    context
+        .reader
         .write(Write::DeleteCredentialName(hash.clone()))
         .await?;
     Ok(Json(json!({"credential_hash":hash,"key_name":null})))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ConfigInput {
+    config: Value,
+    #[serde(default)]
+    note: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RollbackInput {
+    version: u64,
+    #[serde(default)]
+    note: String,
+}
+
+fn validate_note(note: &str) -> Result<&str, (StatusCode, Json<Value>)> {
+    let trimmed = note.trim();
+    if trimmed.chars().count() > 200 || trimmed.chars().any(char::is_control) {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "备注须不超过 200 个字符且不含控制字符",
+        ));
+    }
+    Ok(trimmed)
+}
+
+fn require_store(
+    context: &DashboardContext,
+) -> Result<Arc<ConfigStore>, (StatusCode, Json<Value>)> {
+    context.store.clone().ok_or_else(|| {
+        api_error(
+            StatusCode::FORBIDDEN,
+            "配置编辑已关闭（dashboard.config_edit=false）",
+        )
+    })
+}
+
+fn check_reload_compatible(
+    context: &DashboardContext,
+    next: &Config,
+) -> Result<(), (StatusCode, Json<Value>)> {
+    let mut runtime = next.clone();
+    crate::config::apply_auth_env(&mut runtime);
+    let current = context
+        .app
+        .snapshot
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    runtime.reload_compatible(&current.config).map_err(|e| {
+        api_error(
+            StatusCode::BAD_REQUEST,
+            &format!("该变更需要重启服务后才能生效：{e}"),
+        )
+    })
+}
+
+fn redacted_config_json(config: &Config) -> Value {
+    let mut value = serde_json::to_value(config).unwrap_or(Value::Null);
+    if let Some(auth) = value
+        .get_mut("dashboard")
+        .and_then(|d| d.get_mut("auth"))
+        .and_then(|a| a.as_object_mut())
+    {
+        auth.insert("password".into(), Value::String(String::new()));
+        auth.insert("secret".into(), Value::String(String::new()));
+    }
+    value
+}
+
+async fn current_config(
+    State(context): State<DashboardContext>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let generation = context
+        .app
+        .snapshot
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .generation;
+    let path = context.config_path.clone();
+    let store = context.store.clone();
+    let (config, meta) = tokio::task::spawn_blocking(move || {
+        let config = Config::load(&path)?;
+        let meta = store.map(|s| s.active_meta(generation)).unwrap_or_else(|| {
+            crate::config_store::ConfigVersionMeta {
+                version: generation,
+                created_at_ms: crate::audit::now_ms(),
+                created_by: "local".into(),
+                note: String::new(),
+            }
+        });
+        Ok::<_, String>((config, meta))
+    })
+    .await
+    .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "读取配置任务失败"))?
+    .map_err(|e| api_error(StatusCode::INTERNAL_SERVER_ERROR, &e))?;
+    Ok(Json(json!({
+        "version": meta.version,
+        "created_at_ms": meta.created_at_ms,
+        "created_by": meta.created_by,
+        "note": meta.note,
+        "auth_enabled": context.auth.enabled(),
+        "config_edit_enabled": context.store.is_some(),
+        "config": redacted_config_json(&config),
+    })))
+}
+
+async fn validate_config(
+    State(context): State<DashboardContext>,
+    Json(input): Json<ConfigInput>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let config = Config::from_json_value(input.config)
+        .map_err(|e| api_error(StatusCode::BAD_REQUEST, &e))?;
+    check_reload_compatible(&context, &config)?;
+    Ok(Json(json!({
+        "valid": true,
+        "default_provider": config.default_provider,
+        "providers": config.providers.len(),
+        "routes": config.routes.len(),
+    })))
+}
+
+async fn publish_config(
+    State(context): State<DashboardContext>,
+    Extension(subject): Extension<AdminSubject>,
+    Json(input): Json<ConfigInput>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let note = validate_note(&input.note)?.to_string();
+    let config = Config::from_json_value(input.config)
+        .map_err(|e| api_error(StatusCode::BAD_REQUEST, &e))?;
+    check_reload_compatible(&context, &config)?;
+    let store = require_store(&context)?;
+    let app = context.app.clone();
+    let operator = subject.0.clone();
+    let (meta, saved) =
+        tokio::task::spawn_blocking(move || store.publish(&app, config, &operator, &note))
+            .await
+            .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "写入配置任务失败"))?
+            .map_err(|e| api_error(StatusCode::BAD_REQUEST, &e))?;
+    tracing::info!(event = "config_published", version = meta.version, operator = %subject.0);
+    Ok(Json(json!({
+        "version": meta.version,
+        "created_at_ms": meta.created_at_ms,
+        "created_by": meta.created_by,
+        "note": meta.note,
+        "config": redacted_config_json(&saved),
+    })))
+}
+
+async fn config_versions(
+    State(context): State<DashboardContext>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let generation = context
+        .app
+        .snapshot
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .generation;
+    let store = require_store(&context)?;
+    let versions = tokio::task::spawn_blocking(move || store.list_versions(generation))
+        .await
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "读取版本历史失败"))?;
+    Ok(Json(json!({"versions":versions})))
+}
+
+async fn config_version_detail(
+    State(context): State<DashboardContext>,
+    Path(version): Path<u64>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let store = require_store(&context)?;
+    let record = tokio::task::spawn_blocking(move || store.load_version(version))
+        .await
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "读取版本详情失败"))?
+        .map_err(|e| api_error(StatusCode::INTERNAL_SERVER_ERROR, &e))?
+        .ok_or_else(|| api_error(StatusCode::NOT_FOUND, "未找到该配置版本"))?;
+    Ok(Json(json!({
+        "version": record.0.version,
+        "created_at_ms": record.0.created_at_ms,
+        "created_by": record.0.created_by,
+        "note": record.0.note,
+        "config": redacted_config_json(&record.1),
+    })))
+}
+
+async fn rollback_config(
+    State(context): State<DashboardContext>,
+    Extension(subject): Extension<AdminSubject>,
+    Json(input): Json<RollbackInput>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let note = validate_note(&input.note)?;
+    let note = if note.is_empty() {
+        format!("Rollback to v{}", input.version)
+    } else {
+        note.to_string()
+    };
+    let store = require_store(&context)?;
+    let load_store = store.clone();
+    let target = tokio::task::spawn_blocking(move || load_store.load_version(input.version))
+        .await
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "读取回滚目标失败"))?
+        .map_err(|e| api_error(StatusCode::INTERNAL_SERVER_ERROR, &e))?
+        .ok_or_else(|| api_error(StatusCode::NOT_FOUND, "未找到要回滚的配置版本"))?
+        .1;
+    check_reload_compatible(&context, &target)?;
+    let app = context.app.clone();
+    let operator = subject.0.clone();
+    let (meta, saved) =
+        tokio::task::spawn_blocking(move || store.publish(&app, target, &operator, &note))
+            .await
+            .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "回滚写入失败"))?
+            .map_err(|e| api_error(StatusCode::BAD_REQUEST, &e))?;
+    tracing::info!(
+        event = "config_rolled_back",
+        source_version = input.version,
+        version = meta.version,
+        operator = %subject.0
+    );
+    Ok(Json(json!({
+        "version": meta.version,
+        "rolled_back_from": input.version,
+        "config": redacted_config_json(&saved),
+    })))
 }
 fn is_credential_hash(hash: &str) -> bool {
     hash.len() == 64
@@ -636,16 +929,23 @@ fn validate_credential_hash(hash: &str) -> Result<(), (StatusCode, Json<Value>)>
     }
     Ok(())
 }
-async fn private_headers(request: Request, next: Next) -> Response {
+async fn private_headers(
+    State(auth): State<Authenticator>,
+    request: Request,
+    next: Next,
+) -> Response {
     // IP-literal hosts prevent an arbitrary website from rebinding its DNS to this private reader.
-    // Named public reverse proxies should terminate authentication and rewrite Host to an IP.
+    // Named reverse-proxy hosts must be explicitly listed in dashboard.auth.allowed_hosts.
     let valid_host = request
         .headers()
         .get(header::HOST)
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.parse::<axum::http::uri::Authority>().ok())
         .is_some_and(|a| {
-            a.host() == "localhost" || a.host().trim_matches(['[', ']']).parse::<IpAddr>().is_ok()
+            let host = a.host();
+            host == "localhost"
+                || host.trim_matches(['[', ']']).parse::<IpAddr>().is_ok()
+                || auth.allowed_hosts().iter().any(|allowed| allowed == host)
         });
     let cross_site = request
         .headers()

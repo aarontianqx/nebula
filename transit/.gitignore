@@ -5,6 +5,7 @@
 /logs/
 /state/
 /captures/
+/history/
 .env
 .env.*
 *.local.toml

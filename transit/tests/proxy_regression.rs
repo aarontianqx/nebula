@@ -51,6 +51,26 @@ fn events(directory: &std::path::Path) -> Vec<serde_json::Value> {
         .collect()
 }
 
+fn wait_ready(service: &mut Service, address: SocketAddr) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        assert!(
+            service.child.try_wait().unwrap().is_none(),
+            "service exited"
+        );
+        // "startup" is logged only after this child has successfully bound the listener,
+        // avoiding port-reuse races with parallel fixture listeners.
+        let bound = events(&service.directory)
+            .iter()
+            .any(|entry| entry["fields"]["event"] == "startup");
+        if bound && request(address, "/_transit/health/live").contains(r#""status":"alive""#) {
+            return;
+        }
+        assert!(Instant::now() < deadline, "service did not start");
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
 #[test]
 fn content_length_responses_finish_and_report_upstream_errors() {
     let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -118,18 +138,7 @@ fn content_length_responses_finish_and_report_upstream_errors() {
         .spawn()
         .unwrap();
     let mut service = Service { child, directory };
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        assert!(
-            service.child.try_wait().unwrap().is_none(),
-            "service exited"
-        );
-        if TcpStream::connect_timeout(&address, Duration::from_millis(50)).is_ok() {
-            break;
-        }
-        assert!(Instant::now() < deadline, "service did not start");
-        thread::sleep(Duration::from_millis(10));
-    }
+    wait_ready(&mut service, address);
     let success = request(address, "/ok");
     assert!(success.starts_with("HTTP/1.1 200"), "{success}");
     assert!(success.ends_with(r#"{"ok":true}"#), "{success}");
@@ -294,18 +303,7 @@ request_profile = "edit"
         .spawn()
         .unwrap();
     let mut service = Service { child, directory };
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        assert!(
-            service.child.try_wait().unwrap().is_none(),
-            "service exited"
-        );
-        if TcpStream::connect_timeout(&address, Duration::from_millis(50)).is_ok() {
-            break;
-        }
-        assert!(Instant::now() < deadline, "service did not start");
-        thread::sleep(Duration::from_millis(10));
-    }
+    wait_ready(&mut service, address);
     let ordinary = r#"{ "model": "fixture-model", "messages": [], "temperature": 0.2, "thinking": {"type":"enabled"}, "reasoning_effort":"high", "custom":true }"#;
     let edit = r#"{"model":"edit-fast","prompt":"<|fim_prefix|>def add(a,b):\n    <|fim_suffix|>\n<|fim_middle|>","temperature":0.2,"max_tokens":512}"#;
     for (path, body) in [
@@ -474,18 +472,7 @@ max_request_bytes = 64
         .spawn()
         .unwrap();
     let mut service = Service { child, directory };
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        assert!(
-            service.child.try_wait().unwrap().is_none(),
-            "service exited"
-        );
-        if TcpStream::connect_timeout(&address, Duration::from_millis(50)).is_ok() {
-            break;
-        }
-        assert!(Instant::now() < deadline, "service did not start");
-        thread::sleep(Duration::from_millis(10));
-    }
+    wait_ready(&mut service, address);
     let client = Client::builder(TokioExecutor::new()).build_http::<Full<Bytes>>();
     let large = json!({"model":"chat-latest","messages":[{"role":"user","content":"x".repeat(2*1024*1024)}]}).to_string();
     let edit = json!({"model":"chat-latest","prompt":"complete code","stream":false}).to_string();

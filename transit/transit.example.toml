@@ -67,10 +67,23 @@ expose_health = false
 requests_per_second = 60
 
 [dashboard]
-# Embedded statistics UI and credential-name mappings; requires audit.enabled=true. No Node.js needed.
+# Embedded statistics UI, credential-name mappings and TOML config editor; requires audit.enabled=true.
 enabled = false
 # Separate management port. Use a private network or authenticated reverse proxy for remote access.
 listen = "127.0.0.1:8788"
+# Allow editing transit.toml from the console (atomic write + up to 20 backups in <config_dir>/history/).
+# Enable auth below when binding to a non-loopback address.
+config_edit = true
+
+# Optional console login (disabled by default for local single-user usage).
+# TRANSIT_AUTH_USERNAME / TRANSIT_AUTH_PASSWORD / TRANSIT_AUTH_SECRET environment variables override these at runtime.
+# [dashboard.auth]
+# enabled = true
+# username = "admin"
+# password = "change-me"
+# secret = "replace-with-at-least-16-random-chars"
+# token_ttl_seconds = 604800
+# allowed_hosts = []
 
 # Replace this placeholder origin and model IDs before using a real endpoint.
 # Credentials belong in your client; Transit has no API key configuration.

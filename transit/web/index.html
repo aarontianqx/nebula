@@ -31,19 +31,42 @@
           >
           <span id="updated">—</span>
         </div>
-        <button
-          type="button"
-          id="open-key-manager"
-          class="key-manager-button"
-        >
-          <span data-i18n="keys.manage">Key 管理</span>
-        </button>
         <div
           id="language-switch"
           class="language-switch"
           role="group"
           data-i18n-aria-label="language.choose"
         ></div>
+        <div class="admin-menu" id="admin-menu">
+          <button
+            type="button"
+            id="admin-menu-toggle"
+            class="key-manager-button admin-trigger"
+            aria-haspopup="menu"
+            aria-expanded="false"
+            aria-controls="admin-dropdown"
+          >
+            <span class="admin-avatar" id="admin-avatar" aria-hidden="true">A</span>
+            <span data-i18n="nav.admin">管理</span>
+            <span class="admin-chevron" aria-hidden="true">▾</span>
+          </button>
+          <div class="admin-dropdown" id="admin-dropdown" role="menu" hidden>
+            <button type="button" role="menuitem" id="open-config-manager">
+              <span data-i18n="config.manage">配置管理</span>
+            </button>
+            <button type="button" role="menuitem" id="open-key-manager">
+              <span data-i18n="keys.manage">Key 管理</span>
+            </button>
+            <div class="admin-dropdown-divider" role="separator"></div>
+            <div class="admin-dropdown-user">
+              <span data-i18n="auth.signedInAs">当前登录</span>
+              <strong id="current-user"></strong>
+            </div>
+            <button type="button" role="menuitem" id="logout-button" class="danger">
+              <span data-i18n="auth.logout">退出登录</span>
+            </button>
+          </div>
+        </div>
       </div>
     </header>
     <main>
@@ -393,6 +416,108 @@
         ></span>
         <div id="key-list" class="key-list">
           <p class="empty" data-i18n="common.waiting">等待数据</p>
+        </div>
+      </div>
+    </dialog>
+    <dialog id="login-dialog" class="login-dialog" aria-labelledby="login-title">
+      <form id="login-form" class="login-form" novalidate>
+        <div class="login-brand">
+          <span class="brand-mark">t<span>↗</span></span>
+          <h2 id="login-title" data-i18n="auth.title">登录 Transit 管理后台</h2>
+        </div>
+        <p class="login-hint" data-i18n="auth.hint">仅限内部管理员访问，代理转发接口不受影响。</p>
+        <label class="cfg-field">
+          <span data-i18n="auth.username">用户名</span>
+          <input id="login-username" name="username" autocomplete="username" required maxlength="64" />
+        </label>
+        <label class="cfg-field">
+          <span data-i18n="auth.password">密码</span>
+          <input id="login-password" name="password" type="password" autocomplete="current-password" required />
+        </label>
+        <p id="login-feedback" class="cfg-error" role="alert" aria-live="polite"></p>
+        <button type="submit" id="login-submit" class="login-submit">
+          <span data-i18n="auth.submit">登录</span>
+        </button>
+      </form>
+    </dialog>
+    <dialog id="config-manager" class="config-dialog" aria-labelledby="config-manager-title">
+      <div class="dialog-header">
+        <div class="detail-headline">
+          <h2 id="config-manager-title" data-i18n="config.title">配置管理</h2>
+          <button id="close-config-manager" type="button" data-i18n-aria-label="config.close" aria-label="关闭配置管理">✕</button>
+        </div>
+        <div class="cfg-tabs" role="tablist">
+          <button type="button" id="cfg-tab-aliases" role="tab" aria-selected="true" class="selected" data-i18n="config.tabAliases">模型别名</button>
+          <button type="button" id="cfg-tab-routes" role="tab" aria-selected="false" data-i18n="config.tabRoutes">Provider 与路由</button>
+          <button type="button" id="cfg-tab-policies" role="tab" aria-selected="false" data-i18n="config.tabPolicies">策略开关</button>
+          <button type="button" id="cfg-tab-json" role="tab" aria-selected="false" data-i18n="config.tabJson">JSON 编辑</button>
+          <button type="button" id="cfg-tab-history" role="tab" aria-selected="false" data-i18n="config.tabHistory">版本历史</button>
+        </div>
+      </div>
+      <div class="cfg-body">
+        <div id="cfg-pane-aliases">
+          <div class="cfg-toolbar">
+            <div id="cfg-summary" class="cfg-summary"></div>
+            <input id="cfg-alias-search" type="search" class="cfg-search" data-i18n-placeholder="config.searchAlias" placeholder="搜索别名或模型…" />
+          </div>
+          <div class="cfg-provider-switch" id="cfg-alias-providers" role="group" aria-label="Provider"></div>
+          <p class="cfg-hint" data-i18n="config.aliasHint">客户端请求中的别名会在转发到该 Provider 前替换为实际上游模型；未匹配的模型名保持原样。</p>
+          <div class="cfg-table-wrap">
+            <table class="cfg-table">
+              <thead>
+                <tr>
+                  <th data-i18n="config.aliasName">调用别名（客户端模型名）</th>
+                  <th aria-hidden="true"></th>
+                  <th data-i18n="config.aliasTarget">实际上游模型</th>
+                  <th class="numeric" data-i18n="config.actions">操作</th>
+                </tr>
+              </thead>
+              <tbody id="cfg-alias-rows"></tbody>
+            </table>
+          </div>
+          <button type="button" id="cfg-add-alias" class="cfg-add-row" data-i18n="config.addAlias">+ 新增别名</button>
+        </div>
+        <div id="cfg-pane-routes" hidden>
+          <section class="cfg-section">
+            <div class="cfg-section-head">
+              <div>
+                <h3 data-i18n="config.providers">上游 Providers</h3>
+                <p class="cfg-hint" data-i18n="config.providersHint">定义上游服务地址与请求参数 Profile，点击行展开编辑。</p>
+              </div>
+              <button type="button" id="cfg-add-provider" class="cfg-small" data-i18n="config.addProvider">+ 添加 Provider</button>
+            </div>
+            <div id="cfg-providers" class="cfg-accordion"></div>
+          </section>
+          <section class="cfg-section">
+            <div class="cfg-section-head">
+              <div>
+                <h3 data-i18n="config.routes">路由规则</h3>
+                <p class="cfg-hint" data-i18n="config.routesHint">将特定路径映射到指定 Provider，或启用协议转换；未命中时使用默认 Provider。</p>
+              </div>
+              <button type="button" id="cfg-add-route" class="cfg-small" data-i18n="config.addRoute">+ 添加路由</button>
+            </div>
+            <div id="cfg-routes" class="cfg-accordion"></div>
+          </section>
+        </div>
+        <div id="cfg-pane-policies" hidden>
+          <div id="cfg-toggles" class="cfg-policy-grid"></div>
+        </div>
+        <div id="cfg-pane-json" hidden>
+          <p class="cfg-hint" data-i18n="config.jsonHint">直接编辑完整业务配置 JSON，切换到其它标签页时会自动解析并同步。</p>
+          <textarea id="cfg-json" class="cfg-textarea cfg-code cfg-json-editor" spellcheck="false"></textarea>
+        </div>
+        <div id="cfg-pane-history" hidden>
+          <div id="cfg-history-list" class="cfg-history"></div>
+        </div>
+      </div>
+      <div class="cfg-footer">
+        <span id="cfg-dirty" class="cfg-dirty" hidden><span data-i18n="config.dirty">● 有未发布的修改</span></span>
+        <input id="cfg-note" type="text" maxlength="200" data-i18n-placeholder="config.notePlaceholder" placeholder="变更备注（可选）" />
+        <span id="cfg-feedback" role="status" aria-live="polite"></span>
+        <div class="cfg-footer-actions">
+          <button type="button" id="cfg-refresh" data-i18n="config.reload">重新读取</button>
+          <button type="button" id="cfg-validate" data-i18n="config.validate">校验配置</button>
+          <button type="button" id="cfg-publish" class="cfg-primary" data-i18n="config.publish">发布生效</button>
         </div>
       </div>
     </dialog>
