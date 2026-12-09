@@ -145,7 +145,7 @@ retention_days = 3
 - Linux 单机部署推荐使用[用户级 systemd 模板](deploy/transit.user.service)，将程序安装到 `~/.local/bin/transit`，不依赖源码目录。安装、自启动、原子更新及临时服务迁移见[运维部署流程](specs/features/operations.md#linux-用户级-systemd推荐单机部署)。需要专用服务账户时使用[系统级模板](deploy/transit.service)。
 - 容器：在本目录执行 `docker build -t transit .`；配置须监听容器可访问的地址，挂载整个配置目录及可写状态卷。细节见 [运维](specs/features/operations.md#部署)。
 - 检查：`cargo fmt --all --check`、`cargo clippy --locked --all-targets -- -D warnings`、`cargo test --locked`。
-- CI 执行以上检查、release 构建与模板校验；transit-v* tag 触发 Linux x64/arm64、macOS arm64 发布工作流。
+- CI 工作流（`CI transit`）仅支持在 GitHub Actions 中手动触发（`workflow_dispatch`），提交前请在本地执行以上检查；transit-v* tag 触发 Linux x64/arm64、macOS arm64 发布工作流。
 
 ## 维护文档
 

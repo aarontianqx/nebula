@@ -1,10 +1,5 @@
 name: CI transit
 on:
-  push:
-    branches: [main]
-    paths: ["transit/**", ".github/workflows/transit-ci.yml"]
-  pull_request:
-    paths: ["transit/**", ".github/workflows/transit-ci.yml"]
   workflow_dispatch:
 permissions:
   contents: read

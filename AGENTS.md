@@ -58,4 +58,4 @@ nebula/
 
 ## CI/CD
 
-GitHub Actions for CI. Per-project release workflows triggered by project-scoped tags (e.g. `tap-v0.1.0`).
+GitHub Actions CI workflows (`*-ci.yml`) run manually via `workflow_dispatch` only (no automatic push/PR runs); run `cargo`/`pnpm` checks locally before committing. Per-project release workflows triggered by project-scoped tags (e.g. `tap-v0.1.0`).

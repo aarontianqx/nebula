@@ -1,17 +1,6 @@
 name: CI pulsar
 
 on:
-  push:
-    branches: [main]
-    paths:
-      - "pulsar/**"
-      - ".github/workflows/pulsar-ci.yml"
-  pull_request:
-    paths:
-      - "pulsar/**"
-      - ".github/workflows/pulsar-ci.yml"
-  # Path filters are skipped by GitHub when a push diff cannot be computed
-  # (force push / >300 changed files); allow manual runs as an escape hatch.
   workflow_dispatch:
 
 permissions:

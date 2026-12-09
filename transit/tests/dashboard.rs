@@ -22,6 +22,20 @@ impl Drop for Service {
         let _ = fs::remove_dir_all(&self.directory);
     }
 }
+
+fn dashboard_started(service: &Service) -> bool {
+    // "dashboard_started" is logged only after this child has successfully bound the
+    // dashboard listener, preventing false positives when parallel tests reuse ports.
+    fs::read_dir(service.directory.join("logs"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "jsonl"))
+        .any(|entry| {
+            fs::read_to_string(entry.path())
+                .is_ok_and(|text| text.contains(r#""event":"dashboard_started""#))
+        })
+}
 fn send(
     address: std::net::SocketAddr,
     method: &str,
@@ -111,7 +125,8 @@ origin="http://127.0.0.1:1"
             service.child.try_wait().unwrap().is_none(),
             "service exited"
         );
-        if TcpStream::connect(address).is_ok()
+        if dashboard_started(&service)
+            && TcpStream::connect(address).is_ok()
             && get(address, "/", "").2.contains("Transit · 请求观测")
         {
             break;
@@ -597,7 +612,8 @@ fn spawn_service(toml: &str) -> (Service, std::net::SocketAddr, std::net::Socket
             service.child.try_wait().unwrap().is_none(),
             "service exited"
         );
-        if TcpStream::connect(dashboard_address).is_ok()
+        if dashboard_started(&service)
+            && TcpStream::connect(dashboard_address).is_ok()
             && get(dashboard_address, "/", "")
                 .2
                 .contains("Transit · 请求观测")

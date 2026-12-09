@@ -1,17 +1,6 @@
 name: CI tap
 
 on:
-  push:
-    branches: [main]
-    paths:
-      - "tap/**"
-      - ".github/workflows/tap-ci.yml"
-  pull_request:
-    paths:
-      - "tap/**"
-      - ".github/workflows/tap-ci.yml"
-  # Path filters are skipped by GitHub when a push diff cannot be computed
-  # (force push / >300 changed files); allow manual runs as an escape hatch.
   workflow_dispatch:
 
 permissions:
